@@ -199,8 +199,9 @@ with gr.Blocks(title="Fraser Valley River Watch") as demo:
         "**For:** municipal emergency managers and public-works duty officers in Metro Vancouver "
         "and the Fraser Valley.  \n**Decision:** in the next 6 hours, do we escalate? That means "
         "inspecting culverts and debris screens, briefing crews, pre-positioning sandbags, warning residents.  \n"
-        "**Why now:** December is atmospheric-river season. In November 2021, rapid rises on the Sumas "
-        "and Coquitlam systems gave crews only hours to respond.")
+        "**Why now:** December is atmospheric-river season. In November 2021 the Nooksack River (Washington) "
+        "overflowed across the border into the Sumas Prairie, and crews had only hours to respond. "
+        "The Nooksack is included here as a cross-border early warning.")
     status = gr.Markdown()
     table = gr.Dataframe(label="All rivers, sorted by predicted rise", interactive=False, wrap=True)
     with gr.Row():
@@ -214,16 +215,20 @@ with gr.Blocks(title="Fraser Valley River Watch") as demo:
     err_scope = gr.Radio(["This river", "All rivers"], value="All rivers", label="Error chart covers")
     err = gr.Plot()
     gr.Markdown(
-        "**How it works:** every hour a GitHub Action collects river flow (Environment and Climate "
-        "Change Canada, real-time hydrometric data), weather (Open-Meteo) and a global flood "
-        "forecast (GloFAS via Open-Meteo) into one SQLite database. It then retrains a gradient-boosting "
+        "**How it works:** every hour a GitHub Action collects data from four sources into one SQLite "
+        "database: river flow from Environment and Climate Change Canada (6 rivers) and the US Geological "
+        "Survey (Nooksack), weather from Open-Meteo, and the Copernicus GloFAS global flood forecast "
+        "(via Open-Meteo). It then retrains a gradient-boosting "
         "model and predicts each river 6 hours ahead. Each prediction is then **self-corrected** using "
         "the model's own average error on that river over the last 12 checked predictions. "
         "This page re-reads the database every 5 minutes.  \n"
         "**Limits:** alert levels are illustrative, based on predicted % rise. They are **not** official "
         "BC River Forecast Centre thresholds. River data is provisional and about 1–2 hours behind "
         "real time. Grey shading marks a replay of past days, used to build the error history. "
-        "Always check official advisories.")
+        "Always check official advisories.  \n"
+        "**Sources:** [ECCC real-time hydrometric data](https://api.weather.gc.ca/collections/hydrometric-realtime) · "
+        "[USGS Water Services](https://waterservices.usgs.gov/) · [Open-Meteo](https://open-meteo.com/) · "
+        "[GloFAS via Open-Meteo Flood API](https://open-meteo.com/en/docs/flood-api)")
 
     inputs = [sid, days, show_raw, show_glofas, err_scope]
     outputs = [status, table, flow, rain, err]

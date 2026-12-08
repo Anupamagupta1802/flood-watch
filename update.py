@@ -2,8 +2,9 @@
 
 Each run does five things, in order:
   1. COLLECT  river flow from Environment Canada (source 1)
-              weather (rain, snow, temperature) from Open-Meteo (source 2)
-              an independent global flood forecast, GloFAS via Open-Meteo (source 3)
+              river flow from the US Geological Survey (source 2)
+              weather (rain, snow, temperature) from Open-Meteo (source 3)
+              an independent global flood forecast, GloFAS via Open-Meteo (source 4)
   2. STORE    everything in ONE SQLite database: data/flood.db
   3. LEARN    retrain the model on all the history collected so far
   4. PREDICT  each river's flow 6 hours ahead, then self-correct the prediction
@@ -100,8 +101,33 @@ def fetch_river(station, start, end) -> pd.DataFrame:
         ["station", "ts", "discharge", "level"]]
 
 
+CFS_TO_M3S = 0.0283168      # USGS reports cubic feet per second
+
+
+def fetch_usgs(site, start, end) -> pd.DataFrame:
+    """Source 2: USGS instantaneous values (15-minute readings -> hourly means, in m3/s)."""
+    hours = max(1, int((end - start).total_seconds() // 3600) + 1)
+    data = get_json("https://waterservices.usgs.gov/nwis/iv/", {
+        "sites": site, "parameterCd": "00060", "format": "json",
+        "period": f"P{hours // 24 + 1}D" if hours > 72 else f"PT{hours}H",
+    })
+    series = data["value"]["timeSeries"]
+    values = series[0]["values"][0]["value"] if series else []
+    df = pd.DataFrame(values)
+    if df.empty:
+        return pd.DataFrame()
+    df["time"] = pd.to_datetime(df["dateTime"], utc=True)
+    df["discharge"] = pd.to_numeric(df["value"], errors="coerce")
+    df = df[df["discharge"] > -999000]                       # USGS "no data" code
+    hourly = (df.set_index("time")["discharge"].mul(CFS_TO_M3S)
+              .resample("1h").mean().dropna().reset_index())
+    hourly["ts"] = hourly["time"].dt.strftime(TS_FMT)
+    hourly["station"], hourly["level"] = site, None
+    return hourly[["station", "ts", "discharge", "level"]]
+
+
 def fetch_weather(station, info, past_days) -> pd.DataFrame:
-    """Source 2: Open-Meteo hourly weather at the gauge: recent hours + 48 h forecast."""
+    """Source 3: Open-Meteo hourly weather at the gauge: recent hours + 48 h forecast."""
     data = get_json("https://api.open-meteo.com/v1/forecast", {
         "latitude": info["lat"], "longitude": info["lon"],
         "hourly": "precipitation,temperature_2m,snowfall",
@@ -116,7 +142,7 @@ def fetch_weather(station, info, past_days) -> pd.DataFrame:
 
 
 def fetch_glofas(station, info, past_days) -> pd.DataFrame:
-    """Source 3: GloFAS daily river-discharge forecast (an independent global model)."""
+    """Source 4: GloFAS daily river-discharge forecast (an independent global model)."""
     data = get_json("https://flood-api.open-meteo.com/v1/flood", {
         "latitude": info["lat"], "longitude": info["lon"], "daily": "river_discharge",
         "past_days": past_days, "forecast_days": 7,
@@ -139,16 +165,16 @@ def upsert(con, table, df, keys):
 
 def collect(con, now):
     counts, problems = {"river": 0, "weather": 0, "glofas": 0}, []
-    first_run = con.execute("SELECT COUNT(*) FROM river_obs").fetchone()[0] == 0
-    past_days = BACKFILL_DAYS + 1 if first_run else 3
     stamp = now.strftime(TS_FMT)
 
     for sid, info in STATIONS.items():
         last = con.execute("SELECT MAX(ts) FROM river_obs WHERE station=?", (sid,)).fetchone()[0]
+        past_days = BACKFILL_DAYS + 1 if last is None else 3      # new river -> fetch 30 days
         start = (now - timedelta(days=BACKFILL_DAYS) if last is None
                  else datetime.strptime(last, TS_FMT).replace(tzinfo=timezone.utc) - timedelta(hours=6))
+        river_fetch = fetch_usgs if info["source"] == "USGS" else fetch_river
         for label, job in [
-            ("river", lambda: fetch_river(sid, start, now)),
+            ("river", lambda: river_fetch(sid, start, now)),
             ("weather", lambda: fetch_weather(sid, info, past_days).assign(fetched_at=stamp)),
             ("glofas", lambda: fetch_glofas(sid, info, past_days).assign(fetched_at=stamp)),
         ]:
@@ -267,7 +293,7 @@ def predict_row(model, con, sid, t, row, version, source):
     return q_now, pred
 
 
-def backtest(con, frames):
+def backtest(con, frames, only=None):
     """First run only: replay the last 10 days hour by hour, as if the system had
     been running then. Each day the model is retrained on everything before
     that day. Gives the dashboard a predicted-vs-actual history from day one."""
@@ -281,7 +307,7 @@ def backtest(con, frames):
         model = train(rows)
         version = new_version(con, len(rows), "replay", day.strftime(TS_FMT))
         for sid, f in frames.items():
-            if f.empty:
+            if f.empty or (only is not None and sid not in only):
                 continue
             todays = f[(f.index >= day) & (f.index < day + pd.Timedelta(days=1)) & f["q"].notna()]
             for t, row in todays.iterrows():
@@ -317,9 +343,11 @@ def main(now=None):
 
     if counts["river"] or con.execute("SELECT COUNT(*) FROM river_obs").fetchone()[0]:
         frames = all_frames(con)
-        if con.execute("SELECT COUNT(*) FROM predictions").fetchone()[0] == 0:
-            print("3a. First run: replaying the last 10 days")
-            backtest(con, frames)
+        have = {r[0] for r in con.execute("SELECT DISTINCT station FROM predictions")}
+        new = {sid for sid, f in frames.items() if not f.empty and sid not in have}
+        if new:
+            print(f"3a. New river(s) {sorted(new)}: replaying the last 10 days")
+            backtest(con, frames, only=new)
         print("3-4. Retraining and predicting 6 hours ahead")
         predict_live(con, frames, now)
 

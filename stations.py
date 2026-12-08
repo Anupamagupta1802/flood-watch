@@ -1,8 +1,10 @@
 """The rivers we watch. One place to change them.
 
-All six report discharge (flow, in cubic metres per second) every 5 minutes
-to Environment and Climate Change Canada (ECCC). Coordinates are the gauge
-locations, used to ask Open-Meteo for the weather right there.
+Six Canadian rivers report flow every 5 minutes to Environment and Climate
+Change Canada (ECCC). One US river, the Nooksack, reports every 15 minutes to
+the US Geological Survey (USGS). In November 2021 the Nooksack overflowed
+across the border into the Sumas Prairie, so it is an early warning for Sumas.
+Coordinates are the gauge locations, used to ask Open-Meteo for the weather there.
 """
 
 STATIONS = {
@@ -12,7 +14,11 @@ STATIONS = {
     "08MH002": {"name": "Coquitlam River at Port Coquitlam",   "lat": 49.2652, "lon": -122.7815},
     "08GA030": {"name": "Seymour River near North Vancouver",  "lat": 49.3420, "lon": -123.0021},
     "08GA022": {"name": "Squamish River near Brackendale",     "lat": 49.7950, "lon": -123.2032},
+    "12211200": {"name": "Nooksack River at Everson, WA (USGS)", "lat": 48.9179, "lon": -122.3479,
+                 "source": "USGS"},
 }
+for _s in STATIONS.values():
+    _s.setdefault("source", "ECCC")
 
 HORIZON_H = 6          # we predict river flow 6 hours ahead
 BACKFILL_DAYS = 30     # ECCC keeps about 30 days of real-time data
