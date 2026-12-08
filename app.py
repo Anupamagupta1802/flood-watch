@@ -82,7 +82,8 @@ def overview(t):
         last = s.iloc[-1]
         change = last["predicted"] / last["current"] - 1
         status, action = status_of(change)
-        recent = s.dropna(subset=["actual"]).tail(24)
+        checked = t["predictions"][(t["predictions"]["station"] == sid)].dropna(subset=["actual"])
+        recent = checked.sort_values("target_ts").tail(24)        # last 24 checked predictions
         rows.append({"River": NAMES[sid],
                      "Flow now (m³/s)": round(last["current"], 1),
                      f"Predicted in {HORIZON_H} h": round(last["predicted"], 1),
