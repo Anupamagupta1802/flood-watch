@@ -51,7 +51,8 @@ def load():
         t = {name: pd.read_sql(f"SELECT * FROM {name}", con) for name in
              ["river_obs", "weather", "glofas", "predictions", "model_runs", "pipeline_runs"]}
     for name, cols in {"river_obs": ["ts"], "weather": ["ts"], "glofas": ["day"],
-                       "predictions": ["made_at", "target_ts"], "pipeline_runs": ["run_at"]}.items():
+                       "predictions": ["made_at", "target_ts"], "pipeline_runs": ["run_at"],
+                       "model_runs": ["trained_at"]}.items():
         for c in cols:
             t[name][c] = pd.to_datetime(t[name][c]).dt.tz_localize("UTC").dt.tz_convert(LOCAL_TZ)
     p = t["predictions"].merge(
@@ -74,6 +75,8 @@ def status_of(change):
 # --------------------------------------------------------------- outputs
 def overview(t):
     live = t["predictions"][t["predictions"]["source"] == "live"]
+    last_obs = t["river_obs"].groupby("station")["ts"].max()
+    now = pd.Timestamp.now(tz=LOCAL_TZ)
     rows = []
     for sid in STATIONS:
         s = live[live["station"] == sid].sort_values("made_at")
@@ -84,10 +87,17 @@ def overview(t):
         status, action = status_of(change)
         checked = t["predictions"][(t["predictions"]["station"] == sid)].dropna(subset=["actual"])
         recent = checked.sort_values("target_ts").tail(24)        # last 24 checked predictions
+        seen = last_obs.get(sid)
+        age_h = (now - seen).total_seconds() / 3600 if seen is not None else None
+        reading = "—" if seen is None else f"{seen:%a %H:%M}" + (" ⚠ stale" if age_h > 6 else "")
+        if age_h is None or age_h > 6:     # don't raise or clear an alert on old data
+            status, action = "⚪ Data delayed", "Feed delayed: check the gauge on the Environment Canada site"
+            change = -9
         rows.append({"River": NAMES[sid],
+                     "Last reading": reading,
                      "Flow now (m³/s)": round(last["current"], 1),
                      f"Predicted in {HORIZON_H} h": round(last["predicted_raw"], 1),
-                     "Change": f"{change:+.0%}",
+                     "Change": "—" if change == -9 else f"{change:+.0%}",
                      "Status": status,
                      "Suggested action": action,
                      "Model error, last 24 h": "—" if recent.empty else f"{recent['err_raw'].mean():.1f}%",
@@ -104,12 +114,17 @@ def headline(t):
     ov = overview(t)
     n_act = ov["Status"].str.contains("Act").sum() if len(ov) else 0
     n_watch = ov["Status"].str.contains("Watch").sum() if len(ov) else 0
+    n_late = ov["Status"].str.contains("delayed").sum() if len(ov) else 0
+    n_ok = len(ov) - n_late
     if n_act:
         msg = f"**{n_act} river(s) rising fast. Consider acting now.**"
     elif n_watch:
         msg = f"**{n_watch} river(s) rising. Watch closely over the next {HORIZON_H} hours.**"
     else:
-        msg = f"**All {len(ov)} rivers steady or falling over the next {HORIZON_H} hours.**"
+        msg = (f"**The {n_ok} river{'s' if n_ok != 1 else ''} with current data "
+               f"{'are' if n_ok != 1 else 'is'} steady or falling over the next {HORIZON_H} hours.**")
+    if n_late:
+        msg += f" ⚪ {n_late} river(s) have delayed data. See 'Last reading'."
     v = t["model_runs"]["version"].max()
     n = t["model_runs"].loc[t["model_runs"]["version"].idxmax(), "n_train"] if len(t["model_runs"]) else 0
     return (f"{msg}\n\nLatest river reading: {obs:%a %d %b, %H:%M} (Pacific) · "
@@ -179,6 +194,67 @@ def error_chart(t, sid):
     return fig
 
 
+def model_history(t):
+    """One row per model version: when it was trained, on how much data, and how
+    accurate its predictions turned out once the real flow was known."""
+    runs = t["model_runs"].rename(columns={"version": "model_version"})
+    p = t["predictions"]
+    checked = (p.dropna(subset=["actual"]).groupby("model_version")
+               .agg(n_checked=("actual", "size"), err_model=("err_raw", "mean"),
+                    err_base=("err_base", "mean")).reset_index())
+    made = p.groupby("model_version").size().rename("n_made").reset_index()
+    h = runs.merge(made, on="model_version", how="left").merge(checked, on="model_version", how="left")
+    return h.sort_values("model_version")
+
+
+def history_chart(t):
+    h = model_history(t).dropna(subset=["err_model"]).sort_values("trained_at")
+    fig = go.Figure()
+    hover = ("Model v%{customdata[0]}<br>trained on %{customdata[1]:,} river-hours"
+             "<br>%{customdata[2]} predictions checked<br>error %{y:.1f}%<extra></extra>")
+    cd = h[["model_version", "n_train", "n_checked"]].values
+    fig.add_scatter(x=h["trained_at"], y=h["err_base"], name="No model (assume no change)",
+                    mode="lines+markers", line=dict(color=BASE, width=1.5, dash="dash"),
+                    marker=dict(size=5), customdata=cd, hovertemplate=hover)
+    fig.add_scatter(x=h["trained_at"], y=h["err_model"], name="Model version's error",
+                    mode="lines+markers", line=dict(color=PRED, width=2.5),
+                    marker=dict(size=7), customdata=cd, hovertemplate=hover)
+    fig.update_layout(title="Each retrained model version, and how accurate its predictions were once checked",
+                      yaxis_title="Average error (% of actual flow)", xaxis_title="When the version was trained",
+                      **LAYOUT)
+    return fig
+
+
+def history_table(t):
+    h = model_history(t).tail(8).iloc[::-1]
+    def fmt(x):
+        return "waiting for actual flow" if pd.isna(x) else f"{x:.1f}%"
+    return pd.DataFrame({
+        "Version": "v" + h["model_version"].astype(str),
+        "Trained (Pacific)": h["trained_at"].dt.strftime("%a %d %b %H:%M"),
+        "Trained on (river-hours)": h["n_train"].map("{:,}".format),
+        "Predictions made": h["n_made"].fillna(0).astype(int),
+        "Checked so far": h["n_checked"].fillna(0).astype(int),
+        "Model error": h["err_model"].map(fmt),
+        "No-model error": h["err_base"].map(fmt),
+    })
+
+
+def history_summary(t):
+    runs = t["model_runs"].sort_values("version")
+    live = runs[runs["source"] == "live"]
+    if live.empty:
+        return ""
+    latest = live.iloc[-1]
+    day_ago = live[live["trained_at"] <= latest["trained_at"] - pd.Timedelta(hours=24)]
+    grown = (f", {latest['n_train'] - day_ago.iloc[-1]['n_train']:,} more river-hours than 24 hours earlier"
+             if len(day_ago) else "")
+    return (f"**The model has been retrained {len(runs)} times** ({len(live)} live hourly retrains "
+            f"plus {len(runs) - len(live)} replay days). Latest: **v{latest['version']}**, trained "
+            f"{latest['trained_at']:%a %H:%M} on {latest['n_train']:,} river-hours{grown}. "
+            f"Each version's predictions are checked 6 hours later against the real flow.")
+
+
 LAYOUT = dict(template="plotly_white", height=360, margin=dict(l=60, r=20, t=60, b=40),
               legend=dict(orientation="h", y=-0.18), hovermode="x unified")
 
@@ -187,7 +263,8 @@ def refresh(sid, days, show_glofas, err_scope):
     t = load()
     err_sid = sid if err_scope == "This river" else "all"
     return (headline(t), overview(t), flow_chart(t, sid, days, show_glofas),
-            rain_chart(t, sid, days), error_chart(t, err_sid))
+            rain_chart(t, sid, days), error_chart(t, err_sid),
+            history_summary(t), history_chart(t), history_table(t))
 
 
 # -------------------------------------------------------------------- UI
@@ -212,6 +289,10 @@ with gr.Blocks(title="Fraser Valley River Watch") as demo:
     rain = gr.Plot()
     err_scope = gr.Radio(["This river", "All rivers"], value="All rivers", label="Error chart covers")
     err = gr.Plot()
+    gr.Markdown("## How the model updates itself")
+    hist_md = gr.Markdown()
+    hist_plot = gr.Plot()
+    hist_table = gr.Dataframe(label="Latest model versions (newest first)", interactive=False, wrap=True)
     gr.Markdown(
         "**How it works:** every hour a GitHub Action collects data from four sources into one SQLite "
         "database: river flow from Environment and Climate Change Canada (6 rivers) and the US Geological "
@@ -229,7 +310,7 @@ with gr.Blocks(title="Fraser Valley River Watch") as demo:
         "[GloFAS via Open-Meteo Flood API](https://open-meteo.com/en/docs/flood-api)")
 
     inputs = [sid, days, show_glofas, err_scope]
-    outputs = [status, table, flow, rain, err]
+    outputs = [status, table, flow, rain, err, hist_md, hist_plot, hist_table]
     demo.load(refresh, inputs, outputs)
     for c in inputs:
         c.change(refresh, inputs, outputs)

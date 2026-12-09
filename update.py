@@ -65,14 +65,14 @@ def get_json(url, params, tries=3):
     """GET with retries: public APIs sometimes time out; one failure shouldn't kill the run."""
     for attempt in range(1, tries + 1):
         try:
-            r = session.get(url, params=params, timeout=60)
+            r = session.get(url, params=params, timeout=(10, 60))   # 10 s to connect, 60 s to read
             r.raise_for_status()
             return r.json()
         except requests.RequestException as exc:
             if attempt == tries:
                 raise
             print(f"  retry {attempt} after error: {exc}")
-            time.sleep(5 * attempt)
+            time.sleep(3 * attempt)
 
 
 def iso(dt):
