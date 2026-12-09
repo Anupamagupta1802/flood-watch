@@ -80,17 +80,17 @@ def overview(t):
         if s.empty:
             continue
         last = s.iloc[-1]
-        change = last["predicted"] / last["current"] - 1
+        change = last["predicted_raw"] / last["current"] - 1
         status, action = status_of(change)
         checked = t["predictions"][(t["predictions"]["station"] == sid)].dropna(subset=["actual"])
         recent = checked.sort_values("target_ts").tail(24)        # last 24 checked predictions
         rows.append({"River": NAMES[sid],
                      "Flow now (m³/s)": round(last["current"], 1),
-                     f"Predicted in {HORIZON_H} h": round(last["predicted"], 1),
+                     f"Predicted in {HORIZON_H} h": round(last["predicted_raw"], 1),
                      "Change": f"{change:+.0%}",
                      "Status": status,
                      "Suggested action": action,
-                     "Model error, last 24 h": "—" if recent.empty else f"{recent['err_model'].mean():.1f}%",
+                     "Model error, last 24 h": "—" if recent.empty else f"{recent['err_raw'].mean():.1f}%",
                      "_sort": change})
     df = pd.DataFrame(rows)
     return df.sort_values("_sort", ascending=False).drop(columns="_sort") if len(df) else df
@@ -116,25 +116,22 @@ def headline(t):
             f"pipeline last ran {mins} min ago · model v{v}, trained on {n:,} river-hours of data")
 
 
-def flow_chart(t, sid, days, show_raw, show_glofas):
+def flow_chart(t, sid, days, show_glofas):
     since = pd.Timestamp.now(tz=LOCAL_TZ) - pd.Timedelta(days=days)
     obs = t["river_obs"][(t["river_obs"]["station"] == sid) & (t["river_obs"]["ts"] >= since)]
     p = t["predictions"][(t["predictions"]["station"] == sid) & (t["predictions"]["target_ts"] >= since)]
     fig = go.Figure()
     fig.add_scatter(x=obs["ts"], y=obs["discharge"], name="Actual flow", mode="lines",
                     line=dict(color=ACTUAL, width=2.5))
-    if show_raw:
-        fig.add_scatter(x=p["target_ts"], y=p["predicted_raw"], name="Model before self-correction",
-                        mode="lines", line=dict(color=RAW, width=1.5, dash="dot"))
-    fig.add_scatter(x=p["target_ts"], y=p["predicted"], name=f"Predicted {HORIZON_H} h earlier",
+    fig.add_scatter(x=p["target_ts"], y=p["predicted_raw"], name=f"Predicted {HORIZON_H} h earlier",
                     mode="lines", line=dict(color=PRED, width=1.5))
     live = p[p["source"] == "live"].sort_values("made_at")
     if len(live):
         nxt = live.iloc[-1]
-        fig.add_scatter(x=[nxt["made_at"], nxt["target_ts"]], y=[nxt["current"], nxt["predicted"]],
+        fig.add_scatter(x=[nxt["made_at"], nxt["target_ts"]], y=[nxt["current"], nxt["predicted_raw"]],
                         mode="lines+markers+text", name="Next 6 h forecast",
                         line=dict(color=PRED, width=3), marker=dict(size=[6, 11]),
-                        text=["", f"  {nxt['predicted']:.0f}"], textposition="middle right",
+                        text=["", f"  {nxt['predicted_raw']:.0f}"], textposition="middle right",
                         showlegend=False)
     if show_glofas:
         g = t["glofas"][(t["glofas"]["station"] == sid) & (t["glofas"]["day"] >= since.normalize())]
@@ -170,13 +167,14 @@ def error_chart(t, sid):
     daily = (p.set_index("target_ts").groupby(pd.Grouper(freq="1D"))
              [["err_base", "err_raw", "err_model"]].mean().dropna())
     fig = go.Figure()
-    for col, name, color, dash in [("err_base", "No model (assume no change)", BASE, "dash"),
-                                   ("err_raw", "Model only", RAW, "dot"),
-                                   ("err_model", "Model + self-correction", PRED, "solid")]:
+    for col, name, color, dash in [("err_base", "No model (assume the river won't change)", BASE, "dash"),
+                                   ("err_raw", "Model (retrained every hour)", PRED, "solid")]:
         fig.add_scatter(x=daily.index, y=daily[col], name=name, mode="lines+markers",
-                        line=dict(color=color, width=2.5 if col == "err_model" else 1.5, dash=dash))
+                        line=dict(color=color, width=2.5 if col == "err_raw" else 1.5, dash=dash))
     where = "all rivers" if sid == "all" else NAMES[sid]
-    fig.update_layout(title=f"Is the model earning its keep? Average daily error, {where}",
+    gain = 1 - p["err_raw"].mean() / p["err_base"].mean() if len(p) else 0
+    fig.update_layout(title=f"Is the model earning its keep? Daily error, {where}: "
+                            f"overall {gain:.0%} lower than assuming no change",
                       yaxis_title="Average error (% of actual flow)", **LAYOUT)
     return fig
 
@@ -185,10 +183,10 @@ LAYOUT = dict(template="plotly_white", height=360, margin=dict(l=60, r=20, t=60,
               legend=dict(orientation="h", y=-0.18), hovermode="x unified")
 
 
-def refresh(sid, days, show_raw, show_glofas, err_scope):
+def refresh(sid, days, show_glofas, err_scope):
     t = load()
     err_sid = sid if err_scope == "This river" else "all"
-    return (headline(t), overview(t), flow_chart(t, sid, days, show_raw, show_glofas),
+    return (headline(t), overview(t), flow_chart(t, sid, days, show_glofas),
             rain_chart(t, sid, days), error_chart(t, err_sid))
 
 
@@ -208,8 +206,8 @@ with gr.Blocks(title="Fraser Valley River Watch") as demo:
         sid = gr.Dropdown([(v, k) for k, v in NAMES.items()], value="08MH001", label="River")
         days = gr.Radio([("24 hours", 1), ("3 days", 3), ("7 days", 7), ("14 days", 14)],
                         value=7, label="Time window")
-        show_raw = gr.Checkbox(value=False, label="Show model before self-correction")
-        show_glofas = gr.Checkbox(value=False, label="Compare with GloFAS global forecast")
+    with gr.Row():
+        show_glofas = gr.Checkbox(value=False, label="Compare with GloFAS global forecast (green line)")
     flow = gr.Plot()
     rain = gr.Plot()
     err_scope = gr.Radio(["This river", "All rivers"], value="All rivers", label="Error chart covers")
@@ -218,10 +216,10 @@ with gr.Blocks(title="Fraser Valley River Watch") as demo:
         "**How it works:** every hour a GitHub Action collects data from four sources into one SQLite "
         "database: river flow from Environment and Climate Change Canada (6 rivers) and the US Geological "
         "Survey (Nooksack), weather from Open-Meteo, and the Copernicus GloFAS global flood forecast "
-        "(via Open-Meteo). It then retrains a gradient-boosting "
-        "model and predicts each river 6 hours ahead. Each prediction is then **self-corrected** using "
-        "the model's own average error on that river over the last 12 checked predictions. "
-        "This page re-reads the database every 5 minutes.  \n"
+        "(via Open-Meteo). It then **retrains** a gradient-boosting "
+        "model on all data collected so far and predicts each river 6 hours ahead, so the model updates "
+        "itself every hour. Every prediction is later checked against what the river actually did "
+        "(orange vs blue above; error chart). This page re-reads the database every 5 minutes.  \n"
         "**Limits:** alert levels are illustrative, based on predicted % rise. They are **not** official "
         "BC River Forecast Centre thresholds. River data is provisional and about 1–2 hours behind "
         "real time. Grey shading marks a replay of past days, used to build the error history. "
@@ -230,7 +228,7 @@ with gr.Blocks(title="Fraser Valley River Watch") as demo:
         "[USGS Water Services](https://waterservices.usgs.gov/) · [Open-Meteo](https://open-meteo.com/) · "
         "[GloFAS via Open-Meteo Flood API](https://open-meteo.com/en/docs/flood-api)")
 
-    inputs = [sid, days, show_raw, show_glofas, err_scope]
+    inputs = [sid, days, show_glofas, err_scope]
     outputs = [status, table, flow, rain, err]
     demo.load(refresh, inputs, outputs)
     for c in inputs:
