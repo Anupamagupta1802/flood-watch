@@ -7,8 +7,7 @@ Each run does five things, in order:
               an independent global flood forecast, GloFAS via Open-Meteo (source 4)
   2. STORE    everything in ONE SQLite database: data/flood.db
   3. LEARN    retrain the model on all the history collected so far
-  4. PREDICT  each river's flow 6 hours ahead, then self-correct the prediction
-              using the model's own recent mistakes on that river
+  4. PREDICT  each river's flow 6 hours ahead
   5. LOG      what happened, so the dashboard can show how fresh the data is
 
 Run it yourself:  python update.py
@@ -30,7 +29,11 @@ DB = Path(__file__).parent / "data" / "flood.db"
 TS_FMT = "%Y-%m-%d %H:%M:%S"           # every time is stored as UTC text
 BACKTEST_DAYS = 10                     # on the first run, replay the last 10 days
 CORRECTION_WINDOW = 12                 # learn from the last 12 checked predictions
-CORRECTION_STRENGTH = 0.7              # how much of the recent average error to remove
+CORRECTION_STRENGTH = 0.0              # OFF. Tested on live data (Dec 9): nudging predictions
+                                       # by recent errors made them WORSE (errors after storms
+                                       # flip direction quickly), so the model's own prediction
+                                       # is used. The model still updates itself: it is
+                                       # retrained every hour on the newest data.
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS river_obs (
