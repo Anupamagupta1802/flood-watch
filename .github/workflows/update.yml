@@ -1,22 +1,25 @@
-# Runs update.py every hour and saves the refreshed database back into the repo.
+# Keeps the river data fresh.
+# GitHub's free scheduler is "best effort": it often starts runs late or skips them.
+# So each run stays alive for about 4 hours and refreshes the data every hour itself.
+# The schedule below only makes sure a new run is always waiting to take over.
 name: Update river data
 
 on:
   schedule:
-    - cron: "17 * * * *"      # every hour at minute 17 (UTC). GitHub may start it a few minutes late.
-  workflow_dispatch:           # adds a "Run workflow" button so you can run it by hand
+    - cron: "7,37 * * * *"     # try twice an hour (off the busy :00 minute)
+  workflow_dispatch:           # "Run workflow" button for manual runs
 
 permissions:
-  contents: write              # allows the job to commit data/flood.db back to the repo
+  contents: write              # lets the job save data/flood.db back to the repo
 
 concurrency:
-  group: update-data           # never run two updates at the same time
+  group: update-data           # only one run at a time; the next one waits its turn
   cancel-in-progress: false
 
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 340
     steps:
       - name: Get the code
         uses: actions/checkout@v4
@@ -31,13 +34,18 @@ jobs:
       - name: Install packages
         run: pip install -r requirements-pipeline.txt
 
-      - name: Collect data, retrain, predict
-        run: python update.py
-
-      - name: Save the updated database
+      - name: Refresh every hour for about 4 hours
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/flood.db
-          git commit -m "Data refresh $(date -u +'%Y-%m-%d %H:%M') UTC" || echo "Nothing new to save"
-          git push
+          failed=0
+          for round in 1 2 3 4 5; do
+            echo "=== Refresh $round of 5 at $(date -u +'%H:%M') UTC ==="
+            git pull --rebase --quiet origin main || true      # pick up any files you uploaded
+            python update.py || { echo "update.py reported a problem (see above)"; failed=1; }
+            git add data/flood.db
+            git commit -m "Data refresh $(date -u +'%Y-%m-%d %H:%M') UTC" || echo "Nothing new to save"
+            git push || (git pull --rebase origin main && git push) || echo "Push failed; will retry next round"
+            if [ "$round" -lt 5 ]; then sleep 3540; fi           # wait 59 minutes
+          done
+          exit $failed          # a red run (and an email) if any refresh failed
