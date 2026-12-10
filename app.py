@@ -138,16 +138,25 @@ def flow_chart(t, sid, days, show_glofas):
     fig = go.Figure()
     fig.add_scatter(x=obs["ts"], y=obs["discharge"], name="Actual flow", mode="lines",
                     line=dict(color=ACTUAL, width=2.5))
-    fig.add_scatter(x=p["target_ts"], y=p["predicted_raw"], name=f"Predicted {HORIZON_H} h earlier",
+    p = p.sort_values("target_ts")
+    checked, waiting = p[p["actual"].notna()], p[p["actual"].isna()]
+    # Checked predictions: their 6 hours have passed, so we can compare with blue.
+    fig.add_scatter(x=checked["target_ts"], y=checked["predicted_raw"],
+                    name=f"Predicted {HORIZON_H} h earlier (checked)",
                     mode="lines", line=dict(color=PRED, width=1.5))
-    live = p[p["source"] == "live"].sort_values("made_at")
-    if len(live):
-        nxt = live.iloc[-1]
-        fig.add_scatter(x=[nxt["made_at"], nxt["target_ts"]], y=[nxt["current"], nxt["predicted_raw"]],
-                        mode="lines+markers+text", name="Next 6 h forecast",
-                        line=dict(color=PRED, width=3), marker=dict(size=[6, 11]),
-                        text=["", f"  {nxt['predicted_raw']:.0f}"], textposition="middle right",
-                        showlegend=False)
+    # Waiting predictions: made in the last few hours, for times that haven't happened yet.
+    if len(waiting):
+        last = waiting.iloc[-1]
+        first = waiting.iloc[0]          # start the dotted line at the reading it was made from
+        wx = [first["made_at"]] + list(waiting["target_ts"])
+        wy = [first["current"]] + list(waiting["predicted_raw"])
+        fig.add_scatter(x=wx, y=wy,
+                        name="Predicted, waiting to be checked",
+                        mode="lines+markers", line=dict(color=PRED, width=2, dash="dot"),
+                        marker=dict(size=[0] + [5] * (len(waiting) - 1) + [11]))
+        fig.add_annotation(x=last["target_ts"], y=last["predicted_raw"],
+                           text=f"latest forecast: {last['predicted_raw']:.0f}",
+                           showarrow=False, xanchor="left", xshift=8, font=dict(color=PRED))
     if show_glofas:
         g = t["glofas"][(t["glofas"]["station"] == sid) & (t["glofas"]["day"] >= since.normalize())]
         fig.add_scatter(x=g["day"] + pd.Timedelta(hours=12), y=g["discharge"], name="GloFAS (global model, daily)",
@@ -208,25 +217,33 @@ def model_history(t):
 
 
 def history_chart(t):
-    h = model_history(t).dropna(subset=["err_model"]).sort_values("trained_at")
+    """Per day: how much lower the model's error was than the 'no change' guess.
+    Both errors are measured against the actual flow, for the same predictions."""
+    p = t["predictions"].dropna(subset=["actual"])
+    daily = (p.set_index("target_ts").groupby(pd.Grouper(freq="1D"))
+             [["err_base", "err_raw"]].mean().dropna())
+    gain = (1 - daily["err_raw"] / daily["err_base"]) * 100
+    today = pd.Timestamp.now(tz=LOCAL_TZ).normalize()
+    colors = [PRED if g >= 0 else BASE for g in gain]
     fig = go.Figure()
-    hover = ("Model v%{customdata[0]}<br>trained on %{customdata[1]:,} river-hours"
-             "<br>%{customdata[2]} predictions checked<br>error %{y:.1f}%<extra></extra>")
-    cd = h[["model_version", "n_train", "n_checked"]].values
-    fig.add_scatter(x=h["trained_at"], y=h["err_base"], name="No model (assume no change)",
-                    mode="lines+markers", line=dict(color=BASE, width=1.5, dash="dash"),
-                    marker=dict(size=5), customdata=cd, hovertemplate=hover)
-    fig.add_scatter(x=h["trained_at"], y=h["err_model"], name="Model version's error",
-                    mode="lines+markers", line=dict(color=PRED, width=2.5),
-                    marker=dict(size=7), customdata=cd, hovertemplate=hover)
-    fig.update_layout(title="Each retrained model version, and how accurate its predictions were once checked",
-                      yaxis_title="Average error (% of actual flow)", xaxis_title="When the version was trained",
-                      **LAYOUT)
+    fig.add_bar(x=gain.index, y=gain.values,
+                marker=dict(color=colors, opacity=[0.45 if d >= today else 1 for d in gain.index]),
+                text=[f"{g:+.0f}%" for g in gain.values], textposition="outside",
+                customdata=daily[["err_raw", "err_base"]].values,
+                hovertemplate="%{x|%a %d %b}<br>model error %{customdata[0]:.1f}%"
+                              "<br>no-model error %{customdata[1]:.1f}%<br>model better by %{y:.0f}%<extra></extra>")
+    fig.add_hline(y=0, line_color="#888", line_width=1)
+    fig.update_layout(title="How much better than assuming no change? Model's advantage, by day "
+                            "(today's bar is faded: still being checked)",
+                      yaxis_title="% lower error than 'no change'", showlegend=False,
+                      yaxis_range=[min(0, gain.min()) - 10, gain.max() + 15],
+                      **{**LAYOUT, "hovermode": "closest"})
     return fig
 
 
 def history_table(t):
-    h = model_history(t).tail(8).iloc[::-1]
+    h = model_history(t)
+    h = h[h["n_made"].fillna(0) > 0].tail(8).iloc[::-1]   # versions that made predictions
     def fmt(x):
         return "waiting for actual flow" if pd.isna(x) else f"{x:.1f}%"
     return pd.DataFrame({
