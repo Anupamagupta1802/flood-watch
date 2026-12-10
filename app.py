@@ -216,31 +216,6 @@ def model_history(t):
     return h.sort_values("model_version")
 
 
-def history_chart(t):
-    """Per day: how much lower the model's error was than the 'no change' guess.
-    Both errors are measured against the actual flow, for the same predictions."""
-    p = t["predictions"].dropna(subset=["actual"])
-    daily = (p.set_index("target_ts").groupby(pd.Grouper(freq="1D"))
-             [["err_base", "err_raw"]].mean().dropna())
-    gain = (1 - daily["err_raw"] / daily["err_base"]) * 100
-    today = pd.Timestamp.now(tz=LOCAL_TZ).normalize()
-    colors = [PRED if g >= 0 else BASE for g in gain]
-    fig = go.Figure()
-    fig.add_bar(x=gain.index, y=gain.values,
-                marker=dict(color=colors, opacity=[0.45 if d >= today else 1 for d in gain.index]),
-                text=[f"{g:+.0f}%" for g in gain.values], textposition="outside",
-                customdata=daily[["err_raw", "err_base"]].values,
-                hovertemplate="%{x|%a %d %b}<br>model error %{customdata[0]:.1f}%"
-                              "<br>no-model error %{customdata[1]:.1f}%<br>model better by %{y:.0f}%<extra></extra>")
-    fig.add_hline(y=0, line_color="#888", line_width=1)
-    fig.update_layout(title="How much better than assuming no change? Model's advantage, by day "
-                            "(today's bar is faded: still being checked)",
-                      yaxis_title="% lower error than 'no change'", showlegend=False,
-                      yaxis_range=[min(0, gain.min()) - 10, gain.max() + 15],
-                      **{**LAYOUT, "hovermode": "closest"})
-    return fig
-
-
 def history_table(t):
     h = model_history(t)
     h = h[h["n_made"].fillna(0) > 0].tail(8).iloc[::-1]   # versions that made predictions
@@ -281,7 +256,7 @@ def refresh(sid, days, show_glofas, err_scope):
     err_sid = sid if err_scope == "This river" else "all"
     return (headline(t), overview(t), flow_chart(t, sid, days, show_glofas),
             rain_chart(t, sid, days), error_chart(t, err_sid),
-            history_summary(t), history_chart(t), history_table(t))
+            history_summary(t), history_table(t))
 
 
 # -------------------------------------------------------------------- UI
@@ -308,7 +283,6 @@ with gr.Blocks(title="Fraser Valley River Watch") as demo:
     err = gr.Plot()
     gr.Markdown("## How the model updates itself")
     hist_md = gr.Markdown()
-    hist_plot = gr.Plot()
     hist_table = gr.Dataframe(label="Latest model versions (newest first)", interactive=False, wrap=True)
     gr.Markdown(
         "**How it works:** every hour a GitHub Action collects data from four sources into one SQLite "
@@ -327,7 +301,7 @@ with gr.Blocks(title="Fraser Valley River Watch") as demo:
         "[GloFAS via Open-Meteo Flood API](https://open-meteo.com/en/docs/flood-api)")
 
     inputs = [sid, days, show_glofas, err_scope]
-    outputs = [status, table, flow, rain, err, hist_md, hist_plot, hist_table]
+    outputs = [status, table, flow, rain, err, hist_md, hist_table]
     demo.load(refresh, inputs, outputs)
     for c in inputs:
         c.change(refresh, inputs, outputs)
